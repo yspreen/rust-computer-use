@@ -1,5 +1,5 @@
 //! Clean-room MCP stdio server exposing the Codex Computer Use tool interface on macOS.
-mod aerospace;
+mod lightwing;
 mod apps;
 mod ax;
 mod browser;
@@ -261,16 +261,13 @@ fn advertised() -> Value {
     let click = t.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "click").unwrap();
     let mut d = click["description"].as_str().unwrap_or("").to_string();
     d += ". Prefer element_index. Where synthesized clicks can't land (a window outside every display, or a sandboxed app's open or save panel), a click falls back to accessibility as a second choice: it selects a row (a double click opens it) or focuses a field";
-    if aerospace::running() {
-        d += ". As a last resort, for a window on a hidden AeroSpace workspace, AeroSpace is switched off for about a second so the click lands, which briefly shows the user every hidden window";
-    }
     click["description"] = json!(d + ".");
     let list = t.as_array_mut().unwrap();
     if apps::installed(browser::BROWSER) {
         let open = list.iter_mut().find(|t| t["name"] == "open_browser_window").unwrap();
         let mut d = open["description"].as_str().unwrap_or("").to_string();
-        if aerospace::running() {
-            d += &format!(". It is kept on the hidden AeroSpace workspace \"{AGENT_WORKSPACE}\", off screen");
+        if lightwing::running() {
+            d += ". Lightwing keeps this agent window behind personal windows at normal screen coordinates. It may be visible through gaps";
         }
         open["description"] = json!(d);
     } else {
@@ -378,15 +375,19 @@ fn call(srv: &mut Server, name: &str, a: &Value) -> Result<Value, String> {
     let acting = ACTING.lock().unwrap();
     // A session's own browser window becomes the app's key window for the action (keys go to
     // the key window), inside the app and without activating it; the user's window is key
-    // again afterwards. While the user is in the app that would move their focus, and AeroSpace
-    // would follow it to the hidden workspace, so only actions that need no focus go ahead.
+    // again afterwards. If the user is in Safari, allow only actions that need no focus.
     let root = ax::app_element(app.pid);
     let mut restore = false;
-    if let Some(own) = browser::mine(app.pid).and_then(|id| browser::find(app.pid, id)) {
+    let agent = browser::mine(app.pid);
+    if agent.is_some() || !browser::name().is_empty() {
+        let own = browser::pick(app.pid)?.ok_or("No browser window available.")?;
+        if ax::window_id(own.0) != Some(snap.window_id) {
+            return Err("Browser window changed. Call get_app_state before acting.".into());
+        }
+        if lightwing::running() { lightwing::register(app.pid, snap.window_id)?; }
         let key = ax::attr(root.0, "AXFocusedWindow");
         if key.as_ref().and_then(|k| ax::window_id(k.0)) != ax::window_id(own.0) {
-            // Either the process taking the user's keystrokes or the frontmost app (which
-            // AeroSpace follows); the two disagree at times, such as while a system alert shows.
+            // A system alert can make the key process differ from the frontmost app.
             if preventer::key_focus() == Some(app.pid) || apps::frontmost() == Some(app.pid) {
                 HANDS_OFF.with(|h| h.set(true));
             } else {
@@ -418,6 +419,11 @@ fn call(srv: &mut Server, name: &str, a: &Value) -> Result<Value, String> {
     if restore {
         if acted.is_ok() { settle(app.pid); } else { std::thread::sleep(std::time::Duration::from_millis(100)); }
         browser::home(app.pid);
+    }
+    if let Some(id) = agent.filter(|_| lightwing::running()) {
+        lightwing::register(app.pid, id).map_err(|e| format!(
+            "The action was already attempted. Check the window state before repeating it. {e}"
+        ))?;
     }
     drop(acting);
     acted?;
@@ -465,11 +471,10 @@ fn hands_off(app: &apps::App) -> Result<(), String> {
 }
 
 /// open_browser_window: a new Safari window (the agents' browser, so logins persist), made
-/// with super+n while Safari stays in the back, then moved to a hidden AeroSpace workspace
-/// when AeroSpace runs, and kept for this session. Not in the original.
+/// with super+n in the background. Lightwing checks the window order before we return.
 fn open_browser(srv: &mut Server) -> Result<Value, String> {
     let app = apps::resolve(browser::BROWSER)?;
-    if browser::mine(app.pid).and_then(|id| browser::find(app.pid, id)).is_none() {
+    if browser::current(app.pid)?.is_none() {
         let root = ax::app_element(app.pid);
         // A browser that just launched is still opening its own first window: wait until its
         // window count holds for 0.5 s (at most 3 s), so that one isn't taken for the new one.
@@ -480,10 +485,13 @@ fn open_browser(srv: &mut Server) -> Result<Value, String> {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if count() != last { (last, since) = (count(), std::time::Instant::now()); }
         }
+        // Keep the before/after comparison and claim together. A concurrent
+        // super+n or focus restoration could otherwise claim the wrong window.
+        let _acting = ACTING.lock().unwrap();
+        let _creation = lightwing::creating()?;
         let before: Vec<u32> = windows(app.pid, false).into_iter().map(|w| w.0).collect();
         let key = ax::attr(root.0, "AXFocusedWindow");
         {
-            let _acting = ACTING.lock().unwrap();
             let frame = key.as_ref().and_then(|k| ax::frame(k.0)).unwrap_or_default();
             input::target(app.pid, key.as_ref().and_then(|k| ax::window_id(k.0)).unwrap_or(0), Pt { x: frame.0, y: frame.1 });
             if !srv.enforcers.contains_key(&app.pid) {
@@ -496,16 +504,20 @@ fn open_browser(srv: &mut Server) -> Result<Value, String> {
             input::press("super+n").map_err(server_err)?;
             input::end_event(app.pid);
         }
-        let new = (0..60).find_map(|_| {
+        let (new, window) = (0..60).find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
             // The new window is the one super+n made key.
-            ax::attr(root.0, "AXFocusedWindow").and_then(|w| ax::window_id(w.0)).filter(|id| !before.contains(id))
+            let w = ax::attr(root.0, "AXFocusedWindow")?;
+            let id = ax::window_id(w.0)?;
+            (id != 0 && !before.contains(&id)).then_some((id, w))
         }).ok_or(server_err("Safari didn't open a new window."))?;
-        browser::claim(app.pid, new);
-        if aerospace::running() {
-            aerospace::park(new, AGENT_WORKSPACE);
-        }
+        browser::claim(app.pid, new, window)?;
+        srv.snaps.remove(&(app.pid, browser::name()));
         browser::home(app.pid);
+    }
+    if lightwing::running() {
+        let id = browser::mine(app.pid).ok_or("Agent registration lost before handoff.")?;
+        lightwing::register(app.pid, id)?;
     }
     let mut out = state(&mut srv.snaps, &app, true)?;
     let handle = match browser::name() { n if n.is_empty() => "Safari".to_string(), n => format!("Safari#{n}") };
@@ -513,9 +525,6 @@ fn open_browser(srv: &mut Server) -> Result<Value, String> {
     out.as_array_mut().unwrap().insert(0, json!({"type": "text", "text": note}));
     Ok(out)
 }
-
-/// The hidden AeroSpace workspace agents' browser windows live on.
-const AGENT_WORKSPACE: &str = "agents";
 
 /// The menu the original treats as open per app: a menu bar item it "clicked" without pressing
 /// it (the controller's open-menu box), so the real menu never appears on screen.
@@ -605,33 +614,6 @@ fn act(snap: &Snapshot, name: &str, a: &Value, app: &apps::App, enforcer: &focus
         "click" => {
             let button = a["mouse_button"].as_str().unwrap_or("left");
             let count = a["click_count"].as_i64().unwrap_or(1);
-            // Last resort for a window on a hidden AeroSpace workspace that the accessibility
-            // fallback can't click: switch AeroSpace off so the window comes on screen, click
-            // where the point moved to, switch it back on. Every hidden window shows for a moment.
-            let reveal = |at: Pt, hover: bool| -> Result<(), String> {
-                hands_off(app)?;
-                let bounds = || windows(app.pid, false).into_iter().find(|w| w.0 == snap.window_id).map(|w| w.1);
-                if !aerospace::enable(false) { return visible(at); }
-                let mut done = Err(server_err("AeroSpace was switched off, but the window didn't come on screen."));
-                for _ in 0..20 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    if let Some(b) = bounds().filter(|&b| on_display(b) > 0.5) {
-                        let p = Pt { x: at.x - snap.window.0 + b.0, y: at.y - snap.window.1 + b.1 };
-                        input::target(app.pid, snap.window_id, Pt { x: b.0, y: b.1 });
-                        done = prepare_click(None, p).map(|_| {
-                            cursor::move_to(p, snap.window_id);
-                            click_with_cursor(p, button, count, hover);
-                            std::thread::sleep(std::time::Duration::from_millis(150)); // let it land
-                        });
-                        break;
-                    }
-                }
-                aerospace::enable(true);
-                done
-            };
-            let fallback = |e: &Cf, at: Pt, hover: bool| without_mouse(e, button, count, at, &enforce).or_else(|err| {
-                if !shown(at) && !input::remote() && aerospace::running() { reveal(at, hover) } else { Err(err) }
-            });
             // The cursor glides to the spot first; the click goes out once it is close enough.
             let w = snap.window_id;
             if a.get("element_index").is_some() {
@@ -670,7 +652,7 @@ fn act(snap: &Snapshot, name: &str, a: &Value, app: &apps::App, enforcer: &focus
                 }
                 let at = point.ok_or(server_err("cannotClickOffscreenElement"))?;
                 if !ax::in_web_view(e.0) && (!shown(at) || input::remote()) {
-                    return fallback(e, at, false);
+                    return without_mouse(e, button, count, at, &enforce);
                 }
                 prepare_click(Some(e), at)?;
                 click_with_cursor(at, button, count, false);
@@ -688,8 +670,7 @@ fn act(snap: &Snapshot, name: &str, a: &Value, app: &apps::App, enforcer: &focus
                         .map(|(_, e)| Cf(unsafe { core_foundation_sys::base::CFRetain(e.0) }));
                     match from_tree().or_else(|| ax::element_at(app.pid, at.x, at.y)) {
                         Some(h) if ax::in_web_view(h.0) => {}
-                        Some(h) => return fallback(&h, at, true),
-                        None if aerospace::running() && !input::remote() => return reveal(at, true),
+                        Some(h) => return without_mouse(&h, button, count, at, &enforce),
                         None => visible(at)?,
                     }
                 }
@@ -1105,8 +1086,6 @@ fn render(app: &apps::App) -> Result<(ax::Tree, Cf), String> {
 
 const OFFSCREEN_NOTE: &str = "Note: This window is mostly outside every display (a window manager may have moved it off-screen), so the user can't see it right now. Element actions and keys reach it as usual; prefer them. Clicks at pixel positions fall back to accessibility (select a row, focus a field) and scrolls move the scroll bar, as a second choice.";
 
-const AEROSPACE_NOTE: &str = "AeroSpace is running, so it is likely on a hidden AeroSpace workspace. As a last resort, a pixel click the fallback can't do switches AeroSpace off for about a second, which briefly shows the user every hidden window.";
-
 const SPOTIFY_NOTE: &str = "Note: In order to be usable, Spotify app links must be rewritten as regular links (e.g. use open.spotify.com instead of xpui.app.spotify.com). Only use Spotify links that are written verbatim in the UI above. Note that IDs are only valid with their associated type (e.g. you cannot change an \"album\" URL to a \"track\" URL).";
 
 /// The original's per-app notes: one for browsers, and a file per app named after it.
@@ -1140,11 +1119,8 @@ fn state(snaps: &mut HashMap<(i32, String), Vec<Snapshot>>, app: &apps::App, ful
         // sheet) reads as "Unknown".
         .unwrap_or_else(|| "Unknown".into());
     let mut note = if app.bundle_id == "com.spotify.client" { format!("\n{SPOTIFY_NOTE}\n") } else { String::new() };
-    // Not in the original: a window parked off-screen (another AeroSpace workspace, say) still
-    // captures and takes actions, so nothing else tells the model the user can't see it.
     if on_display(frame) < 0.5 {
-        let aero = if aerospace::running() { format!(" {AEROSPACE_NOTE}") } else { String::new() };
-        note += &format!("\n{OFFSCREEN_NOTE}{aero}\n");
+        note += &format!("\n{OFFSCREEN_NOTE}\n");
     }
     let window = format!("Window: \"{title}\", App: {}.\n{}{note}", app.name, tree.text);
     let body = if full {

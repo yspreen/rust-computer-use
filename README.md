@@ -63,8 +63,7 @@ candidate curves, timed by a spring, and short hops stretch and tilt. The cursor
 dips when it gets there. Unlike the original's, it only shows the action: the
 click goes out at once, without waiting for the cursor.
 It sits just above the app it works in, so windows covering that app cover the
-cursor too. When the app's window isn't on screen (another Space, or a hidden
-AeroSpace workspace) it skips the animation. It fades away after a few idle
+cursor too. When the app's window is on another Space, it skips the animation. It fades away after a few idle
 seconds. Your real pointer never moves.
 
 ## Safety
@@ -129,11 +128,17 @@ whenever it passes `app: "Safari"`; other sessions never see it and get another
 Safari window instead. It closes when the session ends or after 10 minutes
 unused, and a restarted service closes the ones an earlier one left open. A sheet
 left open on the window (a site asking for the location) is cancelled so the
-window can close, and a leave-this-page prompt is confirmed. When
-AeroSpace runs, the window moves to a hidden workspace, `agents`, right after it
-opens. That workspace is set to accordion layout, so windows keep their size as
-agents come and go. Subagents share their parent's session, so each passes its own `name`
-and then uses `app: "Safari#<name>"`.
+window can close, and a leave-this-page prompt is confirmed. Subagents share
+their parent's session, so each passes its own `name` and then uses
+`app: "Safari#<name>"`.
+
+With [Lightwing](https://github.com/yspreen/Lightwing) running, the service
+registers each agent window by Safari's process ID and the window number.
+Lightwing excludes it from shortcuts and pairing, and checks that it sits
+behind overlapping personal windows. It can still show through gaps or on
+an empty desktop. If Lightwing can't confirm the order, retry
+`open_browser_window` with the same name to reuse the reserved window.
+Without Lightwing, Safari handles window placement.
 
 Actions that load a page (Return, a submitted address bar, a followed link)
 answer with the loaded page, waiting up to 10 s for it.
@@ -142,8 +147,7 @@ Safari has one key window, and keys go to it. Before each action the session's
 window is made key inside Safari, without activating Safari. Once the app has
 settled (it takes in queued keys only then), the first window no agent owns is
 made key again. Should the user be in Safari, that
-would pull their focus away (and AeroSpace would follow it to the hidden
-workspace), so then only actions that need no focus run: reading state, clicking
+would pull their focus away, so then only actions that need no focus run: reading state, clicking
 elements by index, `set_value` and scroll. An address bar is submitted with its
 accessibility action instead of Return, so navigating works too. Keys, typing,
 mouse clicks and other submitting fields ask the agent to wait.
@@ -177,12 +181,6 @@ holds up a session working in its own window, which takes no user input.
   scrolls move the scroll bar. Web content is exempt, as WebKit still takes
   those events. The click tool's description and the off-screen note name these
   fallbacks as a second choice after element actions.
-- When [AeroSpace](https://github.com/nikitabobko/AeroSpace) is running, a pixel
-  click on an off-display window that the accessibility fallback can't do
-  switches AeroSpace off through its socket, clicks where the window came on
-  screen, and switches it back on (about 1.3 s; every hidden window shows
-  briefly). Workspace assignments stay as they were. Without AeroSpace, nothing
-  of this is advertised or done.
 - Not reproduced: the URL blocklist (fetched from OpenAI), the lock-screen
   unlock helper, and the original's non-tool features (appshots, recording,
   Messages).
